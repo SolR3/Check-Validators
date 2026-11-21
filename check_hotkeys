@@ -19,6 +19,7 @@ from validator_checker.constants import (
     RED,
     YELLOW,
     WHITE,
+    SubnetDataMainCaller,
 )
 from validator_checker.subnet_data_main import SubnetDataMain
 from validator_checker.utils import (
@@ -99,7 +100,10 @@ def main():
 
     start_time = time.time()
     subnet_data = SubnetDataMain(
-        network, netuids=options.netuids, other_coldkey=options.coldkey
+        SubnetDataMainCaller.CHECK_HOTKEYS,
+        network,
+        netuids=options.netuids,
+        other_coldkey=options.coldkey,
     )
 
     text = Text("\nHotkeys:")

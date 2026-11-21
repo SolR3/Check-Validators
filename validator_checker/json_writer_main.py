@@ -5,7 +5,10 @@ import tempfile
 import time
 
 # Local imports
-from .constants import DATA_FILE_NAME
+from .constants import (
+    DATA_FILE_NAME,
+    SubnetDataMainCaller,
+)
 from .json_writer_base import (
     JsonWriterBase,
     LoopRunnerBase,
@@ -55,9 +58,9 @@ class JsonWriterMain(JsonWriterBase):
         # any exceptions raised are due to subtensor connection errors.
         try:
             subnet_data = SubnetDataMain(
+                SubnetDataMainCaller.WRITE_JSON,
                 self._lite_network,
                 chunk_size=self._chunk_size,
-                calculate_income=True,
             )
         except Exception as err:
             logger.error(f"Subtensor connection failed on '{self._lite_network}'")

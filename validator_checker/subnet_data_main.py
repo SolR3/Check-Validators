@@ -6,7 +6,6 @@ import asyncio
 from collections import defaultdict
 from dataclasses import dataclass, make_dataclass
 import numpy
-import time
 
 # bittensor import
 import bittensor
@@ -20,9 +19,16 @@ from .constants import (
     RIZZO_CHK_HOTKEY,
     RIZZO_HOTKEYS,
     RIZZO_OWNED_COLDKEYS,
+    LEGIT_VALI_COLDKEYS,
+    WEIGHT_COPIER_COLDKEYS,
+    SubnetDataMainCaller,
 )
 from .subnet_data_base import SubnetDataFromSubtensor
 from .utils import logger
+
+
+# TODO - SubnetDataMainCaller enum is so stupid and hacky.
+# Implement lazy attribute access instead.
 
 
 class SubnetDataMain(SubnetDataFromSubtensor):
@@ -30,17 +36,18 @@ class SubnetDataMain(SubnetDataFromSubtensor):
     class ValidatorData:
         block: int
         netuid: int
-        is_owned_subnet: bool
-        subnet_null_consensus: bool
-        subnet_emission: float
-        subnet_alpha_price: float
-        subnet_tao_pool: int
-        subnet_mechs: list[int]
-        subnet_tempo: int
-        subnet_validator_activity_cutoff: int
-        num_total_validators: int
-        num_valid_validators: int
-        rizzo_emission: float
+        is_owned_subnet: bool | None
+        subnet_owner: SubnetDataMain.SubnetOwner | None
+        subnet_null_consensus: bool | None
+        subnet_emission: float | None
+        subnet_alpha_price: float | None
+        subnet_tao_pool: int | None
+        subnet_mechs: list[int] | None
+        subnet_tempo: int | None
+        subnet_validator_activity_cutoff: int | None
+        num_total_validators: int | None
+        num_valid_validators: int | None
+        rizzo_emission: float | None
         rizzo_last_update: list[int] | None
         rizzo_vtrust: float | None
         rt21_vtrust: float | None
@@ -62,9 +69,10 @@ class SubnetDataMain(SubnetDataFromSubtensor):
         missing_chk: float
         chk_pending_block: int | None
         chk_pending_time: int | None
-        child_hotkey_data: list[SubnetDataMain.ChildHotkeyData]
-        pending_child_hotkey_data: list[SubnetDataMain.ChildHotkeyData]
-        validator_hotkeys: SubnetDataMain.ValidatorHotkeys
+        child_hotkey_data: list[SubnetDataMain.ChildHotkeyData] | None
+        pending_child_hotkey_data: list[SubnetDataMain.ChildHotkeyData] | None
+        validator_hotkeys: SubnetDataMain.ValidatorHotkeys | None
+        validator_weights: list[SubnetDataMain.WeightsData] | None
         rizzo_expected_hotkey: str | None
         rizzo_hotkey_chk_take: float
         rizzo_delegate_take: float | None = None
@@ -88,6 +96,12 @@ class SubnetDataMain(SubnetDataFromSubtensor):
         rizzo_hotkey_root_dividends: float | None = None
         rizzo_hotkey_child_data: list[SubnetDataMain.ChildHotkeyData] | None = None
         rizzo_chk_hotkey_children: list[SubnetDataMain.ChkChildData] | None = None
+
+    @dataclass
+    class SubnetOwner:
+        uid: int
+        hotkey: str
+        coldkey: str
 
     @dataclass
     class ChildHotkeyData:
@@ -124,15 +138,25 @@ class SubnetDataMain(SubnetDataFromSubtensor):
         "ValidatorHotkeys", [(k, str) for k in COLDKEYS]
     )
 
+    @dataclass
+    class WeightsData:
+        uid: int
+        hotkey: str
+        coldkey: str
+        vali_name: str
+        vali_type: int  # 0=Rizzo, 1=owner, 2=legit vali, 3=weight copier, 4=unknown
+        vtrust: float
+        updated: list[int]
+        weights: list[dict[int, float]]
+
     def __init__(
-            self, network, netuids=None, chunk_size=0,
-            other_coldkey=None, calculate_income=False,
+            self, caller, network, netuids=None, chunk_size=0, other_coldkey=None,
         ):
         self._netuids = netuids
         self._network = network
         self._chunk_size = chunk_size
         self._other_coldkey = self._get_other_coldkey(other_coldkey)
-        self._calculate_income = calculate_income
+        self._caller = caller
 
         self._global_data = {}
 
@@ -145,71 +169,114 @@ class SubnetDataMain(SubnetDataFromSubtensor):
     def _get_chk_hotkey(self):
         return RIZZO_CHK_HOTKEY
 
-    def _get_subnet_data(self):
-        asyncio.run(self._async_get_subnet_data())
-
     async def _get_validator_data(self, subtensor, block, netuids):
         if type(netuids) != list:
             netuids = [netuids]
 
-        start_time = time.time()
-        logger.info(f"Obtaining data for subnets: {netuids}")
-
         # Get a snapshot at the current block so everything is in sync
         snapshot = await subtensor.at(block)
 
-        # Get consensus mode (Null vs. Yuma) for all subnets. Store as a bool that is True
-        # when when Null consensus is enabled and False when Yuma consensus is enabled.
-        self._subnet_null_consensuses = await asyncio.gather(
-            *[self._get_null_consensus(snapshot, netuid) for netuid in netuids]
-        )
-
-        # Get mechanisms for all subnets.
-        self._mech_splits = await asyncio.gather(
-            *[self._get_mech_split(snapshot, netuid) for netuid in netuids]
-        )
-
-        # Get emission percentage for all subnets.
-        self._subnet_emissions = await self._get_subnet_emissions(snapshot, netuids)
-
-        # Get the validator activity cutoff for all subnets.
-        self._subnet_validator_activity_cutoffs = await asyncio.gather(
-            *[self._get_validator_activity_cutoff(snapshot, netuid) for netuid in netuids]
-        )
+        def convert_to_dict_of_mechid_lists(data_results):
+            # Converts a flattened list of data into a dictionary where the keys are
+            # netuids and the values are lists of data where each item in the list
+            # corresponds to a mechid for that netuid.
+            data_dict = {}
+            ri = 0
+            for ni, netuid in enumerate(netuids):
+                data_list = []
+                for _ in range(len(self._mech_splits[ni])):
+                    data_list.append(data_results[ri])
+                    ri += 1
+                data_dict[netuid] = data_list
+            return data_dict
 
         # Get the metagraphs for all subnets.
         self._metagraphs = await asyncio.gather(
             *[self._get_metagraph(snapshot, netuid) for netuid in netuids]
         )
 
-        # Get the last updated values for all mechids on all subnets.
-        last_updates_results = await asyncio.gather(
-            *[
-                self._get_last_update(snapshot, netuid, mechid)
-                for i, netuid in enumerate(netuids) for mechid in range(len(self._mech_splits[i]))
-            ]
-        )
-        # Store the last_updates in a dictionary where the keys are the netuids and the values
-        # are a list of last_updates for each mechid.
-        self._last_updates_dict = {}
-        ri = 0
-        for ni, netuid in enumerate(netuids):
-            last_updates_for_netuid = []
-            for _ in range(len(self._mech_splits[ni])):
-                last_updates_for_netuid.append(last_updates_results[ri])
-                ri += 1
-            self._last_updates_dict[netuid] = last_updates_for_netuid
+        class DummyNumberList:
+            def __init__(self, _type):
+                self._type = _type
+            def __getitem__(self, index):
+                return self._type(0)
 
-        # Get the vtrust values for all subnets.
-        self._vtrusts = await asyncio.gather(
-            *[self._get_vtrust(snapshot, netuid)  for netuid in netuids]
-        )
+        if self._caller in (
+            SubnetDataMainCaller.CHECK_STATUS,
+            SubnetDataMainCaller.CHECK_CHK,
+            SubnetDataMainCaller.CHECK_WEIGHTS,
+            SubnetDataMainCaller.WRITE_JSON,
+        ):
+            # Get mechanisms for all subnets.
+            self._mech_splits = await asyncio.gather(
+                *[self._get_mech_split(snapshot, netuid) for netuid in netuids]
+            )
 
-        if self._other_coldkey:
-            self._children = [[] for _ in netuids]
-            self._children_pending = [{"children": [], "cooldown_block": 0} for _ in netuids]
-            self._swap_child_hotkeys_dict = dict([(n, (0.0, "")) for n in netuids])
+            # Get the last updated values for all mechids on all subnets.
+            last_updates_results = await asyncio.gather(
+                *[
+                    self._get_last_update(snapshot, netuid, mechid)
+                    for i, netuid in enumerate(netuids) for mechid in range(len(self._mech_splits[i]))
+                ]
+            )
+            # Store the last_updates in a dictionary where the keys are the netuids and the values
+            # are a list of last_updates for each mechid.
+            self._last_updates_dict = convert_to_dict_of_mechid_lists(last_updates_results)
+
+            # Get the vtrust values for all subnets.
+            self._vtrusts = await asyncio.gather(
+                *[self._get_vtrust(snapshot, netuid)  for netuid in netuids]
+            )
         else:
+            self._mech_splits = [[]] * len(netuids)
+            self._last_updates_dict = {n: [] for n in netuids}
+            self._vtrusts = [DummyNumberList(float)] * len(netuids)
+
+        if self._caller in (
+            SubnetDataMainCaller.CHECK_WEIGHTS,
+            SubnetDataMainCaller.WRITE_JSON,
+        ):
+            # Get the weights values for all mechids on all subnets.
+            weights_results = await asyncio.gather(
+                *[
+                    self._get_weights(snapshot, netuid, mechid)
+                    for i, netuid in enumerate(netuids) for mechid in range(len(self._mech_splits[i]))
+                ]
+            )
+            # Store the weights in a dictionary where the keys are the netuids and the values
+            # are the weights for each mechid.
+            self._weights_dict = convert_to_dict_of_mechid_lists(weights_results)
+        else:
+            self._weights_dict = {n: {} for n in netuids}
+
+        if self._caller in (
+            SubnetDataMainCaller.CHECK_STATUS,
+            SubnetDataMainCaller.CHECK_CHK,
+            SubnetDataMainCaller.WRITE_JSON,
+        ):
+            # Get consensus mode (Null vs. Yuma) for all subnets. Store as a bool that is True
+            # when when Null consensus is enabled and False when Yuma consensus is enabled.
+            self._subnet_null_consensuses = await asyncio.gather(
+                *[self._get_null_consensus(snapshot, netuid) for netuid in netuids]
+            )
+
+            # Get emission percentage for all subnets.
+            self._subnet_emissions = await self._get_subnet_emissions(snapshot, netuids)
+
+            # Get the validator activity cutoff for all subnets.
+            self._subnet_validator_activity_cutoffs = await asyncio.gather(
+                *[self._get_validator_activity_cutoff(snapshot, netuid) for netuid in netuids]
+            )
+        else:
+            self._subnet_null_consensuses = [None] * len(netuids)
+            self._subnet_emissions = [None] * len(netuids)
+            self._subnet_validator_activity_cutoffs = [None] * len(netuids)
+
+        if self._caller in (
+            SubnetDataMainCaller.CHECK_STATUS,
+            SubnetDataMainCaller.CHECK_CHK,
+            SubnetDataMainCaller.WRITE_JSON,
+        ) and not self._other_coldkey:
             # Get the list of child hotkeys for each netuid
             self._children = await asyncio.gather(
                 *[self._get_children(snapshot, netuid) for netuid in netuids]
@@ -220,12 +287,18 @@ class SubnetDataMain(SubnetDataFromSubtensor):
             self._children_pending = await asyncio.gather(
                 *[self._get_pending_children(snapshot, netuid) for netuid in netuids]
             )
+        else:
+            self._children = [[]] * len(netuids)
+            self._children_pending = [{"children": [], "cooldown_block": 0}] * len(netuids)
+            self._swap_child_hotkeys_dict = dict([(n, (0.0, "")) for n in netuids])
 
+        # NOTE: These methods rely on self._children and self._children_pending
+        # which are already empty for callers that don't need the hotkey takes.
+        #
         # Get the take for each child hotkey on each netuid.
         self._chk_takes_dict = await self._get_child_hotkey_take_data(
             snapshot, netuids, False
         )
-
         # Get the take for each pending child hotkey on each netuid.
         self._chk_takes_pending_dict = await self._get_child_hotkey_take_data(
             snapshot, netuids, True
@@ -257,7 +330,9 @@ class SubnetDataMain(SubnetDataFromSubtensor):
             t / bittensor.settings.U16_MAX for t in rizzo_hotkey_chk_takes_result
         ]
 
-        if self._calculate_income:
+        if self._caller in (
+            SubnetDataMainCaller.WRITE_JSON,
+        ):
             # Get the network wide values used to calculate income.
             ck_burn, tao_weight = await asyncio.gather(
                 snapshot.query(bittensor.storage.SubtensorModule.CKBurn),
@@ -299,7 +374,7 @@ class SubnetDataMain(SubnetDataFromSubtensor):
                 ]
             )
         else:
-            self._rizzo_income_data = [{} for _ in netuids]
+            self._rizzo_income_data = [{}] * len(netuids)
             self._child_income_data = [
                 [{} for _ in self._children[i]]
                 for i in range(len(netuids))
@@ -308,11 +383,6 @@ class SubnetDataMain(SubnetDataFromSubtensor):
         # Get all of the rest of the data from the metagraph.
         for ni, netuid in enumerate(netuids):
             self._populate_validator_data_for_subnet(ni, netuid, block)
-
-        total_time = time.time() - start_time
-        logger.info(
-            f"Data gathered in {int(total_time)} seconds for subnets: {netuids}."
-        )
 
     def _filter_swap_hotkeys(self):
         swap_child_hotkeys = {}
@@ -661,11 +731,27 @@ class SubnetDataMain(SubnetDataFromSubtensor):
         chk_pending_block = children_pending["cooldown_block"]
         child_takes_pending = self._chk_takes_pending_dict.get(netuid, [])
         rizzo_hotkey_chk_take = self._rizzo_hotkey_chk_takes[netuid_index]
+        weights = self._weights_dict[netuid]
         last_updates = self._last_updates_dict[netuid]
         vtrust = self._vtrusts[netuid_index]
         subnet_alpha_price = metagraph.price
         subnet_tao_pool = round(metagraph.raw["tao_in"] / bittensor.settings.RAO_PER_TAO)
         subnet_tempo = metagraph.tempo
+
+        owner_uid = (
+            metagraph.hotkeys.index(metagraph.owner_hotkey)
+            if metagraph.owner_hotkey in metagraph.hotkeys
+            else (
+                metagraph.coldkeys.index(metagraph.owner_coldkey)
+                if metagraph.owner_coldkey in metagraph.coldkeys
+                else None
+            )
+        )
+        subnet_owner = self.SubnetOwner(
+            uid=owner_uid,
+            hotkey=metagraph.owner_hotkey,
+            coldkey=metagraph.owner_coldkey,
+        )
 
         # Get the hotkeys that we care about (Rizzo, Rt21, etc.)
         vali_hotkeys = {}
@@ -792,7 +878,10 @@ class SubnetDataMain(SubnetDataFromSubtensor):
             for last_update in last_updates
         ]
 
-        valid_uids_all = numpy.unique(numpy.concatenate(valid_uids)).astype(int)
+        valid_uids_all = (
+            numpy.unique(numpy.concatenate(valid_uids)).astype(int)
+            if valid_uids else []
+        )
         num_valid_validators = len(valid_uids_all)
 
         if rizzo_uid is not None:
@@ -860,11 +949,56 @@ class SubnetDataMain(SubnetDataFromSubtensor):
             avg_updated = [int(numpy.round(numpy.average(u))) if u else None for u in updateds]
             max_updated = [int(numpy.max(u)) if u else None for u in updateds]
 
+        def get_validator_name(validator):
+            coldkey = validator.coldkey
+            name = (validator.identity or {}).get("name") or None
+            if not name:
+                if coldkey in LEGIT_VALI_COLDKEYS:
+                    name = LEGIT_VALI_COLDKEYS[coldkey]
+                elif coldkey in WEIGHT_COPIER_COLDKEYS:
+                    name = WEIGHT_COPIER_COLDKEYS[coldkey]
+            if validator.coldkey == metagraph.owner_coldkey:
+                name = f"Owner - {name}" if name else "Owner"
+            return name
+
+        def get_validator_type(validator):
+            if validator.coldkey == COLDKEYS["Rizzo"]:
+                return 0
+            if validator.coldkey == metagraph.owner_coldkey:
+                return 1
+            if validator.coldkey in LEGIT_VALI_COLDKEYS:
+                return 2
+            if validator.coldkey in WEIGHT_COPIER_COLDKEYS:
+                return 3
+            return 4
+
+        # Get validator weights
+        weights_dict = {}
+        for validator in metagraph.validators:
+            weights_dict[validator.uid] = self.WeightsData(
+                uid=validator.uid,
+                hotkey=validator.hotkey,
+                coldkey=validator.coldkey,
+                vali_name=get_validator_name(validator),
+                vali_type=get_validator_type(validator),
+                vtrust=vtrust[validator.uid],
+                updated=[
+                    int(current_block - last_update[validator.uid])
+                    for last_update in last_updates
+                ],
+                weights=[],
+            )
+        for mechid_weights in weights:
+            for uid in weights_dict:
+                weights_dict[uid].weights.append(mechid_weights.get(uid, {}))
+        validator_weights = list(weights_dict.values())
+
         # Store the data.
         self._validator_data[netuid] = self.ValidatorData(
             block=current_block,
             netuid=netuid,
             is_owned_subnet=is_owned_subnet,
+            subnet_owner=subnet_owner,
             subnet_null_consensus=subnet_null_consensus,
             subnet_emission=subnet_emission,
             subnet_alpha_price=subnet_alpha_price,
@@ -899,6 +1033,7 @@ class SubnetDataMain(SubnetDataFromSubtensor):
             child_hotkey_data=child_hotkey_data,
             pending_child_hotkey_data=pending_child_hotkey_data,
             validator_hotkeys=validator_hotkeys,
+            validator_weights=validator_weights,
             rizzo_expected_hotkey=rizzo_expected_hotkey,
             rizzo_hotkey_chk_take=rizzo_hotkey_chk_take,
             **self._rizzo_income_data[netuid_index],

@@ -11,6 +11,7 @@ import time
 sys.path = [os.path.dirname(__file__)] + sys.path
 
 # local imports
+from validator_checker.constants import SubnetDataMainCaller
 from validator_checker.subnet_data_main import SubnetDataMain
 from validator_checker.subnet_printer_chk import SubnetDataPrinter
 from validator_checker.utils import (
@@ -75,7 +76,11 @@ def main():
     )
 
     start_time = time.time()
-    subnet_data = SubnetDataMain(network, netuids=options.netuids)
+    subnet_data = SubnetDataMain(
+        SubnetDataMainCaller.CHECK_CHK,
+        network,
+        netuids=options.netuids,
+    )
     subnet_data_printer = SubnetDataPrinter(
         subnet_data.validator_data, subnet_data.netuids, options.pending,
     )
