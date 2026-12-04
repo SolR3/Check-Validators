@@ -33,6 +33,12 @@ def _parse_args():
     )
 
     parser.add_argument(
+        "--json-weights-folder",
+        required=True,
+        help="The json folder in which to write the weights data json files."
+    )
+
+    parser.add_argument(
         "--json-intervals-folder",
         help="The json folder in which to write the intervals data json files. "
              "If not specified then intervals data will not be written."
